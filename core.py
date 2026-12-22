@@ -25,8 +25,14 @@ from memcache import new_pool
 ##
 
 memc_prefix = 'mikiri-captcha_'
-hdr_cpass_complete = {'x-waf-captcha-challenge': 'complete'}
-hdr_cpass_progress = {'x-waf-captcha-challenge': 'progress'}
+hdr_cpass_complete = {
+    'x-waf-captcha-challenge': 'complete',
+    'Cache-Control': 'no-store',
+}
+hdr_cpass_progress = {
+    'x-waf-captcha-challenge': 'progress',
+    'Cache-Control': 'no-store',
+}
 
 # session lifetime in the memcached, seconds
 sid_ttl = 60
@@ -42,7 +48,14 @@ BOARD_H = 220
 PIECE = 72
 PIECE_RADIUS = 16
 # A finger is not pixel-perfect. The stored answer is the gap's x.
-SLIDER_TOLERANCE = 8
+SLIDER_TOLERANCE = 4
+
+# Per visitor address, counted in Memcached for RATE_WINDOW seconds.
+RATE_WINDOW = 60
+PAGE_RATE_LIMIT = 30
+VERIFY_RATE_LIMIT = 8
+IMAGE_RATE_LIMIT = 60
+DECOY_SLOTS = 2
 
 ##
 
@@ -162,6 +175,51 @@ def answers_match(given, expected):
         return False
 
 
+def safe_log_text(value, limit=120):
+    """Keep request-controlled text on one log line."""
+
+    text = str(value).replace('\r', ' ').replace('\n', ' ')
+    if len(text) > limit:
+        return text[:limit]
+    return text
+
+
+def normalize_ip(value):
+    """Accept a Filter-supplied or socket address for session binding."""
+
+    text = str(value or '').strip().lower()
+    if not text or len(text) > 45:
+        return ''
+    for char in text:
+        if char not in '0123456789abcdef:.':
+            return ''
+    return text
+
+
+def session_key(sid):
+    return memc_prefix + sid
+
+
+def rate_key(kind, ip):
+    return memc_prefix + 'rl_' + kind + '_' + ip
+
+
+def parse_session(raw):
+    """Return the stored session dict, or None when the value is unusable."""
+
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    answer = data.get('answer')
+    ip = data.get('ip')
+    if answer is None or not ip:
+        return None
+    return {'answer': str(answer), 'ip': str(ip)}
+
+
 def captcha_challenge():
     """Horizontal position of the gap. Never the slider's starting point."""
 
@@ -198,8 +256,27 @@ def _puzzle_background(width, height):
         cy = mid + random.randint(-36, 36)
         rad = random.randint(52, 84)
         draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=color)
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=16))
+    # Extra marks so neighbouring holes do not look interchangeable.
+    for _ in range(7):
+        cx = random.randint(20, width - 20)
+        cy = random.randint(16, height - 16)
+        rad = random.randint(10, 28)
+        color = colors[random.randrange(len(colors))]
+        draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=color)
+        x1 = random.randint(0, width)
+        y1 = random.randint(0, height)
+        x2 = min(width, x1 + random.randint(24, 70))
+        y2 = min(height, y1 + random.randint(8, 22))
+        draw.arc((x1, y1, x2, y2), start=random.randint(0, 180),
+                 end=random.randint(181, 360), fill=color, width=3)
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=6))
     image = Image.alpha_composite(image, glow)
+    noise = np.random.randint(0, 28, (height, width, 1), dtype=np.uint8)
+    noise_rgba = np.concatenate(
+        [np.repeat(noise, 3, axis=2), np.full((height, width, 1), 36, dtype=np.uint8)],
+        axis=2,
+    )
+    image = Image.alpha_composite(image, Image.fromarray(noise_rgba, 'RGBA'))
     return _paint_mark(image)
 
 
@@ -259,6 +336,81 @@ def _rounded_mask(size, radius):
     return mask
 
 
+def slot_positions(target_x):
+    """The real gap and decoy gaps that look the same from a distance."""
+
+    low = PIECE + 24
+    high = BOARD_W - PIECE - 16
+    gap = PIECE + 12
+    feasible = [x for x in range(low, high + 1) if abs(x - target_x) >= gap]
+    for _ in range(120):
+        if len(feasible) < 2:
+            break
+        first = feasible[secrets.randbelow(len(feasible))]
+        second = feasible[secrets.randbelow(len(feasible))]
+        if abs(first - second) >= gap:
+            return [target_x, first, second]
+    for i, first in enumerate(feasible):
+        for second in feasible[i + 1:]:
+            if abs(first - second) >= gap:
+                return [target_x, first, second]
+    return [target_x]
+
+
+def paint_slot(board, slot_x, piece_y, donor_x):
+    """
+    Empty a slot and fill it from another part of the board.
+
+    Every slot, real or decoy, is painted the same way, so a darkness scan
+    finds several holes. The loose tile still matches the rim of the real gap.
+    """
+
+    donor = board.crop((donor_x, piece_y, donor_x + PIECE, piece_y + PIECE))
+    donor = donor.filter(ImageFilter.GaussianBlur(radius=2))
+    mask = _rounded_mask(PIECE, PIECE_RADIUS)
+    board.paste(donor, (slot_x, piece_y), mask)
+
+    veil = Image.new('RGBA', board.size, (0, 0, 0, 0))
+    ImageDraw.Draw(veil).rounded_rectangle(
+        (slot_x, piece_y, slot_x + PIECE - 1, piece_y + PIECE - 1),
+        radius=PIECE_RADIUS,
+        fill=(8, 14, 28, 70),
+    )
+    board = Image.alpha_composite(board, veil)
+    rim = Image.new('RGBA', board.size, (0, 0, 0, 0))
+    ImageDraw.Draw(rim).rounded_rectangle(
+        (slot_x, piece_y, slot_x + PIECE - 1, piece_y + PIECE - 1),
+        radius=PIECE_RADIUS,
+        outline=(226, 236, 255, 90),
+        width=2,
+    )
+    return Image.alpha_composite(board, rim)
+
+
+def match_slot_darkness(board, slots, piece_y):
+    """Darken lighter slots so a darkness scan cannot pick a unique hole."""
+
+    gray = np.asarray(board.convert('L'), dtype=np.float32)
+    means = [
+        float(gray[piece_y:piece_y + PIECE, slot_x:slot_x + PIECE].mean())
+        for slot_x in slots
+    ]
+    floor = min(means)
+    for slot_x, mean in zip(slots, means):
+        delta = mean - floor
+        if delta < 1:
+            continue
+        alpha = int(max(0, min(110, round(delta * 2.4))))
+        veil = Image.new('RGBA', board.size, (0, 0, 0, 0))
+        ImageDraw.Draw(veil).rounded_rectangle(
+            (slot_x, piece_y, slot_x + PIECE - 1, piece_y + PIECE - 1),
+            radius=PIECE_RADIUS,
+            fill=(6, 10, 22, alpha),
+        )
+        board = Image.alpha_composite(board, veil)
+    return board
+
+
 def render_puzzle(target_x):
     """
     PNG sprite: the board, then the loose tile at the left of the next row.
@@ -267,24 +419,16 @@ def render_puzzle(target_x):
 
     piece_y = (BOARD_H - PIECE) // 2
     board = _puzzle_background(BOARD_W, BOARD_H)
-    gap = (target_x, piece_y, target_x + PIECE - 1, piece_y + PIECE - 1)
     tile = board.crop((target_x, piece_y, target_x + PIECE, piece_y + PIECE))
     tile.putalpha(_rounded_mask(PIECE, PIECE_RADIUS))
 
-    # The gap keeps a dim copy of the picture, so it reads as a slot
-    # rather than a black sticker. The loose tile is the bright piece.
-    veil = Image.new('RGBA', board.size, (0, 0, 0, 0))
-    veil_draw = ImageDraw.Draw(veil)
-    veil_draw.rounded_rectangle(gap, radius=PIECE_RADIUS, fill=(4, 8, 20, 165))
-    board = Image.alpha_composite(board, veil)
-    rim = Image.new('RGBA', board.size, (0, 0, 0, 0))
-    ImageDraw.Draw(rim).rounded_rectangle(
-        gap,
-        radius=PIECE_RADIUS,
-        outline=(255, 255, 255, 40),
-        width=1,
-    )
-    board = Image.alpha_composite(board, rim)
+    slots = slot_positions(target_x)
+    for slot_x in slots:
+        donor_x = slot_x + PIECE + 10
+        if donor_x > BOARD_W - PIECE:
+            donor_x = max(0, slot_x - PIECE - 10)
+        board = paint_slot(board, slot_x, piece_y, donor_x)
+    board = match_slot_darkness(board, slots, piece_y)
 
     sprite = Image.new('RGBA', (BOARD_W, BOARD_H + PIECE), (0, 0, 0, 0))
     sprite.paste(board, (0, 0))
@@ -296,20 +440,19 @@ def render_puzzle(target_x):
     return out
 
 
-def _captcha_img_gen(sid):
+def _captcha_img_gen(sid, ip):
     try:
 
         # the session id is a part of the memcached key
         if not valid_sid(sid):
             return None
 
-        # receive data from the memcached
-        memout = mclient.get(memc_prefix + sid)
-        if not memout:
+        session = parse_session(mclient.get(session_key(sid)))
+        if session is None or session['ip'] != ip:
             return None
 
         try:
-            target_x = int(json.loads(memout).get('answer'))
+            target_x = int(session['answer'])
         except (TypeError, ValueError):
             return None
         if target_x < 0 or target_x > BOARD_W - PIECE:
@@ -318,29 +461,27 @@ def _captcha_img_gen(sid):
         return render_puzzle(target_x)
 
     except Exception as e:
-        log.error('An error occurred during CAPTCHA generation for SID {}: {}'.format(sid, _err(e)))
+        log.error('An error occurred during CAPTCHA generation for SID {}: {}'.format(
+            safe_log_text(sid), _err(e)))
         return None
 
 
-async def captcha_img_gen(sid):
-    return await _run('cpu', _captcha_img_gen, sid)
+async def captcha_img_gen(sid, ip):
+    return await _run('cpu', _captcha_img_gen, sid, ip)
 
 
 def _session_get(sid):
-    """Returns the stored answer for the session, None when there is none."""
+    """Returns the stored session, None when there is none."""
     try:
 
         if not valid_sid(sid):
             return None
 
-        memout = mclient.get(memc_prefix + sid)
-        if not memout:
-            return None
-
-        return json.loads(memout).get('answer')
+        return parse_session(mclient.get(session_key(sid)))
 
     except Exception as e:
-        log.error('An error occurred while reading the session {}: {}'.format(sid, _err(e)))
+        log.error('An error occurred while reading the session {}: {}'.format(
+            safe_log_text(sid), _err(e)))
         return None
 
 
@@ -349,24 +490,52 @@ async def session_get(sid):
 
 
 def _session_drop(sid):
-    """Removes a solved session so that it cannot be replayed."""
+    """Removes a session. True only when this call deleted the key."""
     try:
 
-        if valid_sid(sid):
-            mclient.delete(memc_prefix + sid)
+        if not valid_sid(sid):
+            return False
+        return bool(mclient.delete(session_key(sid)))
 
     except Exception as e:
-        log.error('An error occurred while removing the session {}: {}'.format(sid, _err(e)))
+        log.error('An error occurred while removing the session {}: {}'.format(
+            safe_log_text(sid), _err(e)))
+        return False
 
 
 async def session_drop(sid):
-    # A solved session has to be removed even when the worker is at the cap.
+    # A checked session has to be removed even when the worker is at the cap.
     return await _run('io', _session_drop, sid, limit=False)
 
 
-def _request_preprocessing():
+def _rate_limited(kind, ip, limit):
+    """True when this address has already used its budget for the window."""
+
+    if not ip:
+        return True
+
+    key = rate_key(kind, ip)
+    if mclient.add(key, '1', RATE_WINDOW):
+        return False
+
+    count = mclient.incr(key)
+    if count is None:
+        return not mclient.add(key, '1', RATE_WINDOW)
+    return int(count) > limit
+
+
+async def rate_limited(kind, ip, limit):
+    result = await _run('io', _rate_limited, kind, ip, limit)
+    # A dropped or failed counter must not open the gate.
+    return True if result is None else bool(result)
+
+
+def _request_preprocessing(ip):
     """Creates a new CAPTCHA session and returns its id."""
     try:
+
+        if not ip:
+            return None
 
         # init: an unpredictable, non-reusable session id
         sid = secrets.token_urlsafe(16)
@@ -374,15 +543,17 @@ def _request_preprocessing():
         # the gap position is the only secret; the picture is drawn from it
         answer = captcha_challenge()
 
-        # update the sessions
-        mclient.set(
-            memc_prefix + sid,
+        stored = mclient.set(
+            session_key(sid),
             json.dumps({
                 'answer': answer,
+                'ip': ip,
             }), sid_ttl
         )
+        if not stored:
+            log.error('Memcached did not store the CAPTCHA session')
+            return None
 
-        # return
         return sid
 
     except Exception as e:
@@ -390,5 +561,5 @@ def _request_preprocessing():
         return None
 
 
-async def request_preprocessing():
-    return await _run('io', _request_preprocessing)
+async def request_preprocessing(ip):
+    return await _run('io', _request_preprocessing, ip)

@@ -2,6 +2,8 @@
 
 ```bash
 apt update && apt install -y nginx python3 python3-venv python3-pip memcached git
+# Keep Memcached on localhost. In /etc/memcached.conf set: -l 127.0.0.1
+# and disable UDP with: -U 0
 python3 -m venv /var/www/mikiri-captcha/venv
 /var/www/mikiri-captcha/venv/bin/python3 -m pip install --upgrade pip
 /var/www/mikiri-captcha/venv/bin/python3 -m pip install -r /var/www/mikiri-captcha/requirements.txt

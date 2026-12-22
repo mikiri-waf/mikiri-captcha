@@ -57,6 +57,16 @@ class Scripted(object):
             raise self.fail
         return True
 
+    def add(self, key, value, expire=0, noreply=None):
+        if self.fail is not None:
+            raise self.fail
+        return True
+
+    def incr(self, key, value=1, noreply=None):
+        if self.fail is not None:
+            raise self.fail
+        return 2
+
     def close(self):
         self.closed = True
 

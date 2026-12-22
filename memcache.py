@@ -93,6 +93,12 @@ class MemcachePool(object):
     def delete(self, key):
         return self._call(lambda client: client.delete(key, noreply=False))
 
+    def add(self, key, value, ttl):
+        return self._call(lambda client: client.add(key, value, expire=ttl, noreply=False))
+
+    def incr(self, key, value=1):
+        return self._call(lambda client: client.incr(key, value, noreply=False))
+
     def _call(self, fn):
         error = None
         for _attempt in range(2):
