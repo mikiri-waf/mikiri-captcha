@@ -8,10 +8,8 @@ Group=www-data
 WorkingDirectory=/var/www/mikiri-captcha
 ExecStart=/var/www/mikiri-captcha/venv/bin/gunicorn -c init.py api:app -k uvicorn.workers.UvicornWorker
 ExecReload=/bin/kill -HUP $MAINPID
-Environment=PYTHONDONTWRITEBYTECODE=1
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/var/log/mikiri/captcha
 
